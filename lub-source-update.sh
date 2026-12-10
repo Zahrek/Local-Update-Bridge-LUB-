@@ -5,6 +5,14 @@ set -euo pipefail
 TARGET="$1"; ARCHIVE="$2"; PARENT_PID="$3"; INSTALL_HELPER="$4"; PERMANENT_TARGET="$5"
 [[ "$TARGET" == *.app && -d "$TARGET" && "$ARCHIVE" == *.zip && -f "$ARCHIVE" ]] || exit 65
 [[ ! -L "$TARGET" && ! -L "$ARCHIVE" ]] || exit 65
+# Validate the install location up front, before any compile work.
+case "$PERMANENT_TARGET" in
+    "$HOME/Documents/App projects/Update Bridge/Local Update Bridge.app") ;;
+    "$TARGET")
+        [[ "$(dirname "$TARGET")" == "/Applications" || "$(dirname "$TARGET")" == "$HOME/Applications" ]] \
+            || { echo 'Unsupported install location' >&2; exit 65; } ;;
+    *) echo 'Unsupported install location' >&2; exit 65 ;;
+esac
 DEST_DIR="$(dirname "$TARGET")"
 [[ -w "$DEST_DIR" ]] || { echo 'App installation folder is not writable' >&2; exit 73; }
 STAGE="$(mktemp -d "${TMPDIR:-/tmp/}lub-source-XXXXXXXX")"
@@ -81,6 +89,7 @@ cat > "$STAGE/compiled.app/Contents/Info.plist" <<PLIST
 <key>CFBundleShortVersionString</key><string>${VERSION}</string>
 <key>CFBundleVersion</key><string>${BUILD}</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
 /usr/bin/plutil -lint "$STAGE/compiled.app/Contents/Info.plist"
@@ -89,7 +98,7 @@ if kill -0 "$PARENT_PID" 2>/dev/null; then echo 'LUB did not exit; no change mad
 # Existing installer stages a copy, swaps bundles, retains backup, and relaunches.
 # Install into a stable project location, not the Downloads or DerivedData app.
 # Preserve the downloaded source archive and source project: they are not temporary artifacts.
-[[ "$PERMANENT_TARGET" == "$HOME/Documents/App projects/Update Bridge/Local Update Bridge.app" ]] || exit 65
+# (install location was validated at the top of this script)
 mkdir -p "$(dirname "$PERMANENT_TARGET")"
 /bin/bash "$INSTALL_HELPER" "$PERMANENT_TARGET" "$STAGE/compiled.app" "$PARENT_PID" "$TARGET"
 printf 'Self-update finished. Log: %s\n' "$LOG"

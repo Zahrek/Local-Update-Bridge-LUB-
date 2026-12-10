@@ -13,6 +13,9 @@ def under(root, rel):
     if not p.resolve().is_relative_to(root): fail('Path escapes root: '+rel)
     return p
 
+def reject_git_destination(parts):
+    if any(part.lower()=='.git' for part in parts): fail('Destination inside .git is not allowed: '+'/'.join(parts))
+
 def load_package(package):
     p=pathlib.Path(package).expanduser().resolve()
     if not p.exists(): fail('Package does not exist')
@@ -41,6 +44,7 @@ def load_package(package):
         if not isinstance(dst,str): fail('Invalid destination path')
         if not re.fullmatch(r'[0-9a-fA-F]{64}',str(h)): fail('Invalid SHA256: '+src)
         under(pathlib.Path('/tmp/lub-source-root'),src); under(pathlib.Path('/tmp/lub-target-root'),dst)
+        reject_git_destination(dst.split('/'))
         if dst in destinations: fail('Repeated destination: '+dst)
         destinations.add(dst)
         data=reader(src)
@@ -51,8 +55,7 @@ def load_package(package):
 
 def report(args,command,**kw):
     obj={'ok':True,'command':command,**kw}
-    if args.json: print(json.dumps(obj,indent=2))
-    else: print(json.dumps(obj,indent=2))
+    print(json.dumps(obj,indent=2))  # output is always JSON; --json is accepted for compatibility
 
 def main():
     ap=argparse.ArgumentParser(prog='lub',description='Local Update Bridge CLI alpha')
@@ -79,14 +82,16 @@ def main():
             for dst,data in payload:
                 out=under(project,dst)
                 if out.exists() and (not out.is_file() or out.is_symlink()): fail('Destination is not a regular file: '+dst)
-                if not out.parent.resolve().is_relative_to(project): fail('Destination parent escapes project: '+dst)
+                parent=out.parent.resolve()
+                if not parent.is_relative_to(project): fail('Destination parent escapes project: '+dst)
+                reject_git_destination(parent.relative_to(project).parts)
                 before=out.read_bytes() if out.exists() else None
                 files.append({'path':dst,'action':'create' if before is None else 'unchanged' if before==data else 'replace','bytes':len(data)})
             if a.command!='apply': return report(a,a.command,project=m['project'],version=m.get('version'),files=files)
             if not a.approve: fail('Explicit --approve required for apply')
             # Backup is outside project, keyed to canonical path to prevent same-name collisions.
             key=hashlib.sha256(str(project).encode()).hexdigest()[:16]
-            backup=pathlib.Path.home()/'.local/share/lub/backups'/key/(str(int(time.time()))+'-'+os.urandom(4).hex())
+            backup=pathlib.Path.home()/'.local/share/lub/backups'/key/(str(time.time_ns())+'-'+os.urandom(4).hex())
             backup.mkdir(parents=True)
             # Ensure no file has been changed by another process since preview.
             restore={'project':str(project),'manifest':m,'files':[],'completed':False}
@@ -118,7 +123,8 @@ def main():
         project=pathlib.Path(getattr(a,'project','.')).expanduser().resolve()
         key=hashlib.sha256(str(project).encode()).hexdigest()[:16]
         backups=pathlib.Path.home()/'.local/share/lub/backups'/key
-        history=sorted((d for d in backups.iterdir() if (d/'restore.json').exists()),reverse=True) if backups.exists() else []
+        history=sorted((d for d in backups.iterdir()
+                         if not d.name.startswith('restored-') and (d/'restore.json').exists()),reverse=True) if backups.exists() else []
         if a.command in ('history','status'): return report(a,a.command,project=str(project),backups=[str(x) for x in history],latest=str(history[0]) if history else None)
         if a.command=='rollback':
             if not a.approve: fail('Explicit --approve required for rollback')

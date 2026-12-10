@@ -62,6 +62,19 @@ struct LUBVersionPolicy {
 }
 // END TESTABLE VERSION POLICY
 
+// BEGIN TESTABLE RELEASE META
+// lub-self-update.json mixes strings and numbers, so decode only the fields we need.
+struct LUBReleaseMeta: Decodable {
+    let bundleID: String
+    let version: String
+    static func parseVersion(_ data: Data) -> String? {
+        guard let meta = try? JSONDecoder().decode(LUBReleaseMeta.self, from: data),
+              meta.bundleID == "org.lub.LocalUpdateBridge", !meta.version.isEmpty else { return nil }
+        return meta.version
+    }
+}
+// END TESTABLE RELEASE META
+
 @MainActor final class Bridge: ObservableObject {
     @Published var projects: [Project] = []
     @Published var candidates: [Candidate] = []
@@ -71,7 +84,7 @@ struct LUBVersionPolicy {
     @Published var buildInProgress = false
     @Published var selfUpdateInProgress = false
     @Published var scheme = ""
-    @Published var buildAfterInstall = true
+    @Published var buildAfterInstall = false
     @Published var showLegacy = false
     // History is visible by default. Users may explicitly hide older releases.
     @Published var latestOnly = false
@@ -409,10 +422,11 @@ struct LUBVersionPolicy {
         let saved = UserDefaults.standard.dictionary(forKey: "lub.folderBookmarks") as? [String: Data] ?? [:]
         for (path, data) in saved {
             var stale = false
-            guard let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale), !stale else {
+            guard let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale) else {
                 permissionNotice = "A folder permission expired. Use Choose Projects Folder or Add Scan Location to renew it."
                 continue
             }
+            if stale { rememberAccess(url); continue }
             scopedURLs[path] = url
             scopedAccess[path] = url.startAccessingSecurityScopedResource()
         }
@@ -570,8 +584,12 @@ struct LUBVersionPolicy {
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-        let permanentApp = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Documents/App projects/Update Bridge/Local Update Bridge.app")
+        let running = Bundle.main.bundleURL
+        let applicationFolders = ["/Applications", fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+        // DMG installs are updated in place; other copies keep the legacy stable location.
+        let permanentApp = applicationFolders.contains(running.deletingLastPathComponent().path)
+            ? running
+            : fm.homeDirectoryForCurrentUser.appendingPathComponent("Documents/App projects/Update Bridge/Local Update Bridge.app")
         proc.arguments = [sourceHelper.path, Bundle.main.bundleURL.path, archive.path,
                           String(ProcessInfo.processInfo.processIdentifier), installHelper.path, permanentApp.path]
         do {
@@ -781,10 +799,7 @@ struct LUBVersionPolicy {
     private func readLUBReleaseVersion(_ path: URL) -> String? {
         for name in ["lub-self-update.json", "Update Bridge/lub-self-update.json"] {
             let (status, output) = run("/usr/bin/unzip", ["-p", path.path, name])
-            if status == 0,
-               let obj = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: String],
-               obj["bundleID"] == "org.lub.LocalUpdateBridge",
-               let version = obj["version"], !version.isEmpty {
+            if status == 0, let version = LUBReleaseMeta.parseVersion(Data(output.utf8)) {
                 return version
             }
         }
@@ -801,6 +816,10 @@ struct LUBVersionPolicy {
     private func safeRelative(_ text: String) -> Bool {
         if text.isEmpty || text.hasPrefix("/") || text.contains("\\") { return false }
         return text.split(separator: "/").allSatisfy { $0 != ".." && $0 != "." && !$0.isEmpty }
+    }
+    // Writing into .git (hooks, config) would run attacker-chosen code on the next git command.
+    private func isForbiddenDestination(_ path: String) -> Bool {
+        path.split(separator: "/").contains { $0.lowercased() == ".git" }
     }
     nonisolated private func run(_ executable: String, _ args: [String], current: URL? = nil) -> (Int32, String) {
         let p = Process()
@@ -822,6 +841,11 @@ struct LUBVersionPolicy {
         if item.projectPath != nil { request(item) }
     }
     func request(_ item: Candidate) { approvedCandidate = item }
+    func fileSummary(_ item: Candidate) -> String {
+        let shown = item.manifest.files.prefix(12).map { "• " + $0.destination }.joined(separator: "\n")
+        let extra = item.manifest.files.count > 12 ? "\n…and \(item.manifest.files.count - 12) more" : ""
+        return shown + extra
+    }
     func install(_ item: Candidate) {
         guard !busy else { return }
         busy = true
@@ -836,7 +860,8 @@ struct LUBVersionPolicy {
             let m = item.manifest
             guard m.project == project.id || m.project.caseInsensitiveCompare(project.id) == .orderedSame else { append("BLOCKED: project mismatch"); return }
             let staging = bridgeRoot.appendingPathComponent("Staging/\(UUID().uuidString)")
-            let backup = bridgeRoot.appendingPathComponent("Backups/\(project.id)/\(m.version)-\(Int(Date().timeIntervalSince1970))")
+            let backup = bridgeRoot.appendingPathComponent("Backups/\(project.id)/\(m.version)-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString)")
+            var attempted = Set<String>()
             do {
                 updateProgress("Snapshotting / staging", 0.10)
                 try fm.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -857,23 +882,38 @@ struct LUBVersionPolicy {
                 }
                 updateProgress("Validating", 0.30)
                 // Validate every listed destination and SHA-256 BEFORE changing any project file.
+                let canonicalTarget = target.resolvingSymlinksInPath().path
+                var destinations = Set<String>()
                 for f in m.files {
                     guard safeRelative(f.source), safeRelative(f.destination), f.source.hasPrefix("payload/"), f.sha256.count == 64 else { append("BLOCKED: invalid manifest paths"); return }
+                    guard !isForbiddenDestination(f.destination) else { append("BLOCKED: destination inside .git is not allowed: \(f.destination)"); return }
+                    guard destinations.insert(f.destination).inserted else { append("BLOCKED: repeated destination: \(f.destination)"); return }
                     let source = staging.appendingPathComponent(f.source)
                     let dest = target.appendingPathComponent(f.destination)
-                    guard !source.resolvingSymlinksInPath().path.hasPrefix(staging.path + "/") == false else { append("BLOCKED: source path escapes staging"); return }
+                    guard source.resolvingSymlinksInPath().path.hasPrefix(staging.resolvingSymlinksInPath().path + "/") else { append("BLOCKED: source path escapes staging"); return }
                     guard source.isFileURL, let data = try? Data(contentsOf: source), data.count <= 20_000_000 else { append("BLOCKED: missing or oversized source \(f.source)"); return }
                     let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
                     guard digest.caseInsensitiveCompare(f.sha256) == .orderedSame else { append("BLOCKED: checksum mismatch for \(f.source)"); return }
-                    let parent = dest.deletingLastPathComponent()
-                    guard parent.resolvingSymlinksInPath().path.hasPrefix(target.resolvingSymlinksInPath().path + "/") || parent.standardizedFileURL == target.standardizedFileURL else { append("BLOCKED: destination leaves project"); return }
+                    let parent = dest.deletingLastPathComponent().resolvingSymlinksInPath().path
+                    guard parent == canonicalTarget || parent.hasPrefix(canonicalTarget + "/") else { append("BLOCKED: destination leaves project"); return }
+                    let relativeParent = String(parent.dropFirst(canonicalTarget.count))
+                    guard !isForbiddenDestination(relativeParent) else { append("BLOCKED: destination inside .git is not allowed: \(f.destination)"); return }
                     if fm.fileExists(atPath: dest.path), (try? dest.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { append("BLOCKED: destination symlink"); return }
                 }
                 let originalPresence = Dictionary(uniqueKeysWithValues: m.files.map {
                     ($0.destination, fm.fileExists(atPath: target.appendingPathComponent($0.destination).path))
                 })
                 var changed: [String] = []
-                // Record the full intended mutation set before changing any project file.
+                // Snapshot every existing destination BEFORE the first project file changes,
+                // so a failure part-way through can always be rolled back completely.
+                for f in m.files {
+                    let existing = target.appendingPathComponent(f.destination)
+                    guard fm.fileExists(atPath: existing.path) else { continue }
+                    let saved = backup.appendingPathComponent(f.destination)
+                    try fm.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try fm.copyItem(at: existing, to: saved)
+                }
+                // Publish the recovery record only once every snapshot is available.
                 let restoreRecord: [String: Any] = [
                     "project": project.id, "version": m.version, "target": target.path,
                     "files": m.files.map { $0.destination }, "originalPresence": originalPresence,
@@ -884,14 +924,10 @@ struct LUBVersionPolicy {
                 updateProgress("Applying", 0.55)
                 for (index, f) in m.files.enumerated() {
                     let dest = target.appendingPathComponent(f.destination)
-                    let backupFile = backup.appendingPathComponent(f.destination)
-                    if fm.fileExists(atPath: dest.path) {
-                        try fm.createDirectory(at: backupFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try fm.copyItem(at: dest, to: backupFile)
-                    }
                     let newFile = staging.appendingPathComponent(f.source)
                     try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                    attempted.insert(f.destination)
                     try fm.copyItem(at: newFile, to: dest)
                     changed.append(f.destination)
                     updateProgress("Applying", 0.55 + 0.25 * Double(index + 1) / Double(m.files.count))
@@ -900,13 +936,23 @@ struct LUBVersionPolicy {
                                               "originalPresence": originalPresence, "completed": true,
                                               "created": ISO8601DateFormatter().string(from: Date())]
                 let json = try JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys])
-                try json.write(to: backup.appendingPathComponent("restore.json"))
+                try json.write(to: backup.appendingPathComponent("restore.json"), options: .atomic)
                 lastBackup = backup
                 reloadInstalledHistory()
                 updateProgress("Applied", 0.85)
                 announce("Installed \(m.version) into \(project.id), backup: \(backup.lastPathComponent)")
                 if buildAfterInstall { build(project) } else { updateProgress("Complete", 1.0); finish("Update applied successfully.", color: .green) }
-            } catch { announce("ERROR: \(error.localizedDescription). Inspect backup before retrying.") }
+            } catch {
+                if attempted.isEmpty {
+                    announce("ERROR: \(error.localizedDescription). No project files changed.")
+                } else {
+                    announce("ERROR: \(error.localizedDescription). Restoring files from backup…")
+                    let previousBackup = lastBackup
+                    lastBackup = backup
+                    rollback(only: attempted)
+                    if lastBackup == nil { lastBackup = previousBackup }
+                }
+            }
         }
     }
     // Build off the main actor so SwiftUI can keep animating the branded mark.
@@ -923,8 +969,15 @@ struct LUBVersionPolicy {
         Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            // Pick the destination from the scheme's SDK instead of assuming iOS.
+            let (settingsStatus, settings) = self.run("/usr/bin/xcrun", ["xcodebuild", "-project", projectPath, "-scheme", chosen, "-configuration", "Debug", "-showBuildSettings"])
+            let buildsForMac = settingsStatus == 0 && settings.split(separator: "\n").contains { line in
+                let setting = String(line).trimmingCharacters(in: .whitespaces)
+                return setting == "PLATFORM_NAME = macosx" || setting.hasPrefix("SDK_NAME = macosx")
+            }
+            let destination = buildsForMac ? "generic/platform=macOS" : "generic/platform=iOS Simulator"
             proc.arguments = ["xcodebuild", "-project", projectPath, "-scheme", chosen,
-                              "-configuration", "Debug", "-destination", "generic/platform=iOS Simulator",
+                              "-configuration", "Debug", "-destination", destination,
                               "CODE_SIGNING_ALLOWED=NO", "build"]
             let outputFile = FileManager.default.temporaryDirectory.appendingPathComponent("lub-build-\(UUID().uuidString).log")
             FileManager.default.createFile(atPath: outputFile.path, contents: nil)
@@ -1072,10 +1125,11 @@ struct LUBVersionPolicy {
             }
         }
     }
-    func rollback() {
+    func rollback(only attempted: Set<String>? = nil) {
         guard let backup = lastBackup, let data = try? Data(contentsOf: backup.appendingPathComponent("restore.json")),
               let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let targetText = record["target"] as? String, let files = record["files"] as? [String] else { append("No rollback available in current session."); return }
+              let targetText = record["target"] as? String, let recordedFiles = record["files"] as? [String] else { append("No rollback available in current session."); return }
+        let files = attempted.map { paths in recordedFiles.filter { paths.contains($0) } } ?? recordedFiles
         let target = URL(fileURLWithPath: targetText)
         guard projects.contains(where: { installDestination(for: $0) == target.standardizedFileURL }) else { append("BLOCKED: rollback target no longer matches a configured project destination"); return }
         let originalPresence = record["originalPresence"] as? [String: Bool] ?? [:]
@@ -1476,7 +1530,7 @@ struct BridgeView: View {
             Button("Apply to project") { if let c = bridge.approvedCandidate { bridge.install(c) } }
         } message: {
             if let c = bridge.approvedCandidate {
-                Text("\(c.manifest.project) v\(c.manifest.version)\n\(c.manifest.files.count) files will be replaced or added. Project: \(c.projectPath?.path ?? "unmatched")\nA backup will be created. Apply only updates you trust.")
+                Text("\(c.manifest.project) v\(c.manifest.version)\n\(c.manifest.files.count) files will be replaced or added. Project: \(c.projectPath?.path ?? "unmatched")\n\(bridge.fileSummary(c))\nA backup will be created. Apply only updates you trust.")
             }
         }
     }
