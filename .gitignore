@@ -11,3 +11,5 @@ __pycache__/
 Logs/
 Backups/
 Staging/
+*.app/
+.Local Update Bridge-backup-*
